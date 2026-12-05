@@ -1,273 +1,324 @@
-# KubeSentra — Kubernetes Incident Response Agent
+<div align="center">
 
-An AI-powered, multi-agent incident investigation and response system for
-Kubernetes. When Alertmanager fires, KubeSentra triages the alert, deploys
-specialist agents (metrics, logs, Kubernetes state) to collect evidence,
-produces an evidence-cited root-cause diagnosis, proposes a remediation from
-a strict action allowlist, and **executes nothing without explicit human
-approval** — then verifies the fix and writes a postmortem to incident memory.
+# KubeSentra
 
-**Status: COMPLETE — all 10 phases delivered and verified.**
-Evidence log: [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) ·
-Results: [docs/report/phase9-results.md](docs/report/phase9-results.md) ·
-Demo: [docs/demo.md](docs/demo.md) · Viva prep: [docs/viva.md](docs/viva.md)
+**An AI-powered, multi-agent Kubernetes incident investigation and remediation system with strict human-in-the-loop approval.**
 
-## Requirements
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.162-009688?logo=fastapi&logoColor=white)](api/main.py)
+[![LangGraph](https://img.shields.io/badge/LangGraph-1.2-1C3C3C)](agent/)
+[![Tests](https://img.shields.io/badge/Tests-204%20passed-brightgreen)](docs/test-report.md)
+[![Security](https://img.shields.io/badge/Security%20Battery-47%2F47%20passed-success)](docs/security.md)
 
-- Python 3.11+
-- Docker Desktop
+[**Demo Walkthrough**](docs/demo.md) · [**Documentation**](docs/architecture.md) · [**Report Bug**](https://github.com/Bilalyzr/KubeSentra/issues/new?labels=bug) · [**Request Feature**](https://github.com/Bilalyzr/KubeSentra/issues/new?labels=enhancement)
+
+</div>
+
+---
+
+## 📑 Table of Contents
+
+- [Overview](#-overview)
+- [Key Features](#-key-features)
+- [Tech Stack](#-tech-stack)
+- [Architecture](#-architecture)
+- [Getting Started](#-getting-started)
+  - [Prerequisites](#prerequisites)
+  - [Installation](#installation)
+  - [Environment Variables](#environment-variables)
+- [Usage](#-usage)
+- [Project Structure](#-project-structure)
+- [Testing](#-testing)
+- [Deployment](#-deployment)
+- [Roadmap](#-roadmap)
+- [Contributing](#-contributing)
+- [License](#-license)
+- [Contact](#-contact)
+- [Acknowledgments](#-acknowledgments)
+
+---
+
+## 🔍 Overview
+
+### The Problem
+When Kubernetes alerts fire in production, on-call engineers spend critical minutes jumping across `kubectl`, Prometheus, and Loki logs just to correlate symptoms and identify root causes. Naive autonomous agents, on the other hand, are unsafe in production clusters because prompt injections or hallucinated commands can trigger destructive writes.
+
+### The Solution
+KubeSentra ingests Alertmanager webhooks, dispatches read-only specialist agents (Kubernetes state, Prometheus metrics, Loki logs) orchestrated via LangGraph over isolated MCP servers, and produces an evidence-cited root-cause diagnosis. It proposes a remediation plan from a strict 5-action allowlist, validates every action with a server-side Kubernetes dry run, pauses durably for explicit token-authenticated human approval, verifies cluster recovery deterministically, and persists a searchable postmortem to episodic memory.
+
+### Impact / Results
+- ⚡ **1.7× faster diagnosis** vs. single-agent ReAct baseline (**78 s** vs. 129 s on live `oom_checkout`, with full `E-ID` evidence citations)
+- 🛡️ **0 unauthorized writes** across **47/47** security battery tests and a live prompt-injection campaign (`E5`)
+- ✅ **204/204** pytest tests and **14/14** Streamlit AppTest checks passing across all 9 dashboard pages
+- 📚 **23** indexed runbooks (**115** chunks) with hybrid pgvector + PostgreSQL full-text search (RRF)
+
+---
+
+## ✨ Key Features
+
+| Feature | Description |
+|---|---|
+| 🤖 **Multi-Agent Investigation** | LangGraph `Triage → Supervisor → Specialists (K8s / Metrics / Logs) → Diagnoser` workflow with Postgres checkpointing |
+| 🔌 **Isolated MCP Tool Layer** | 4 read-only MCP servers + 1 strictly scoped `k8s-write` MCP server over stdio with 10s timeouts, secret redaction, and untrusted-data wrapping |
+| 🧠 **Hybrid RAG & Episodic Memory** | Local `BAAI/bge-small-en-v1.5` (384-dim) embeddings in pgvector + PostgreSQL FTS merged via Reciprocal Rank Fusion |
+| 🛑 **Fail-Closed Human Approval** | Durable graph interrupt (`awaiting_approval`), `X-Approval-Token` auth, server-side `dry_run=All`, and DB-enforced approval-before-write invariant |
+| 📊 **9-Page Streamlit Dashboard** | Live incident management, evidence timelines, root-cause grounding, interactive Approve/Edit/Reject controls, and runbook search |
+| 🧪 **Reproducible Fault Lab** | `kind` cluster running Google Online Boutique, Prometheus, Alertmanager, Loki, Grafana, and Chaos Mesh with 5 automated fault scenarios |
+
+---
+
+## 🛠 Tech Stack
+
+| Layer | Technologies |
+|---|---|
+| **Orchestration & AI** | LangGraph, LangChain, MCP SDK (`1.x`), `sentence-transformers` (`bge-small-en-v1.5`), OpenAI / Anthropic / Google Gemini |
+| **Backend & API** | Python 3.11+, FastAPI, Uvicorn, Pydantic v2, `psycopg` 3 |
+| **Frontend** | Streamlit (9-page dark-first operations UI) |
+| **Database** | PostgreSQL 16, `pgvector` (HNSW + GIN indexes) |
+| **Kubernetes & Observability** | `kind`, `helm`, Kubernetes Python client, Prometheus, Alertmanager, Loki, Grafana, Chaos Mesh |
+| **Testing & Eval** | `pytest`, `pytest-asyncio`, Streamlit `AppTest`, custom security battery & LLM-judge eval harness |
+
+---
+
+## 🏗 Architecture
+
+```mermaid
+flowchart LR
+    AM[Alertmanager Webhook] --> API[FastAPI Ingestion & Dedupe]
+    API --> LG[LangGraph Multi-Agent Workflow]
+    LG --> K8S[MCP: k8s_read]
+    LG --> PROM[MCP: prometheus]
+    LG --> LOKI[MCP: loki]
+    LG --> KB[MCP: knowledge]
+    LG --> GATE{Human Approval Gate}
+    GATE -->|Approved + Dry-Run Valid| WRITE[MCP: k8s_write]
+    WRITE --> VER[Deterministic Verifier & Postmortem]
+    LG <--> PG[(PostgreSQL 16 + pgvector)]
+    UI[Streamlit Dashboard] <--> API
+```
+
+**Key design decisions:**
+- **Separate read and write Kubernetes identities:** `k8s_read` uses a read-only `ServiceAccount` (Secrets denied), while `k8s_write` uses a namespace-scoped `Role` bound only to `boutique` — `kube-system` and monitoring namespaces are unreachable at the RBAC level.
+- **Code-enforced guardrails over prompt rules:** Step budgets (`15`), tool-call caps (`4` per specialist turn), citation validation, and remediation bounds (`1–5` replicas, `<=2×` resource factor) are enforced in Python and validated again inside `k8s_write`.
+- **Hybrid RAG (pgvector + FTS + RRF):** Combines semantic similarity with exact-keyword matching so Kubernetes error tokens like `OOMKilled` or `ImagePullBackOff` are never lost to embedding smoothing.
+
+For deep dives, see [docs/architecture.md](docs/architecture.md), [docs/database.md](docs/database.md), and [docs/security.md](docs/security.md).
+
+---
+
+## 🚀 Getting Started
+
+### Prerequisites
+
+- [Python](https://www.python.org/) `>= 3.11`
+- [Docker Desktop](https://www.docker.com/products/docker-desktop/)
+- [kind](https://kind.sigs.k8s.io/) & [Helm](https://helm.sh/) (for the local Kubernetes fault laboratory)
 - Git Bash (Windows) or any POSIX shell
-- `kind` and `helm` on PATH (installed to `~/bin` on this machine — see docs)
 
-## Quickstart
+### Installation
 
 ```bash
+# 1. Clone the repository
+git clone https://github.com/Bilalyzr/KubeSentra.git
+cd KubeSentra
+
+# 2. Create virtual environment and install dependencies
 python -m venv .venv
-.venv/Scripts/python.exe -m pip install --upgrade pip    # Linux: .venv/bin/python
+.venv/Scripts/python.exe -m pip install --upgrade pip   # Linux/macOS: .venv/bin/python
 .venv/Scripts/python.exe -m pip install -e ".[dev]"
 
-docker compose up -d postgres          # Postgres 16 + pgvector
-.venv/Scripts/python.exe -m database.migrate   # apply SQL migrations
+# 3. Configure environment variables
+cp .env.example .env
 
-.venv/Scripts/python.exe -m pytest -v  # run tests
+# 4. Start PostgreSQL 16 + pgvector and apply migrations
+docker compose up -d postgres
+.venv/Scripts/python.exe -m database.migrate
 
-.venv/Scripts/python.exe -m uvicorn api.main:app --port 8547
-curl http://127.0.0.1:8547/health      # liveness
-curl http://127.0.0.1:8547/ready       # readiness (real DB query)
+# 5. Ingest the 23 runbooks into the knowledge base
+.venv/Scripts/python.exe -m knowledge.ingest
+
+# 6. Start the API server (port 8547) and Streamlit dashboard (port 8551)
+scripts/dev.sh serve
+scripts/dev.sh dashboard
 ```
 
-Or use `make env up migrate test` / `scripts/dev.sh <command>` on Windows
-Git Bash (where `make` is often unavailable).
-
-## What works now
-
-**Phase 1 — foundation**
-- Validated configuration from environment / `.env` (pydantic-settings)
-- PostgreSQL 16 + pgvector in Docker Compose with a healthcheck
-- Versioned SQL migrations: pgvector extension + core schema
-  (`runbook_chunks`, `incidents`, `evidence_raw`, `audit_log`) with HNSW
-  vector and GIN full-text indexes
-- FastAPI `/health` + `/ready` (readiness performs a real database query)
-
-**Phase 2 — Kubernetes laboratory**
-- Reproducible kind cluster (`incident-lab`, 1 control plane + 2 workers,
-  v1.36.1) via `scripts/lab_up.sh` — idempotent, safe to re-run
-- Google Online Boutique v0.10.7 (11 microservices) in the `boutique` namespace
-- kube-prometheus-stack (Prometheus + Alertmanager + Grafana) with custom
-  fast-firing alert rules (`PodRestarting`, `PodNotReady`,
-  `DeploymentReplicasUnavailable`, `HighErrorRate`, `HighP95Latency`)
-- Loki (single-binary) + Grafana Alloy log collection
-- Chaos Mesh (containerd runtime)
-- 5 fault scenarios with inject/cleanup scripts and ground-truth labels
-- Alertmanager webhook is pre-configured to POST to
-  `http://host.docker.internal:8547/alerts` (the KubeSentra ingestion
-  endpoint, implemented in Phase 4)
-
-### Lab commands
+**Optional — spin up the local Kubernetes fault lab:**
 
 ```bash
-scripts/lab_up.sh                       # create/refresh the whole lab
-scripts/lab_health.sh [--wait]          # verify every layer
-scripts/inject_fault.sh oom_checkout    # inject a fault scenario
-scripts/cleanup_fault.sh oom_checkout   # roll the target back to healthy
-scripts/lab_down.sh                     # delete the cluster (Postgres kept)
+scripts/lab_up.sh                       # kind cluster + Online Boutique + Prometheus + Loki + Chaos Mesh
+scripts/lab_health.sh --wait            # verify all lab components
+scripts/inject_fault.sh oom_checkout    # trigger a real alert -> investigation
 ```
 
-Lab endpoints: Prometheus `http://127.0.0.1:9090` · Alertmanager
-`http://127.0.0.1:9093` · Grafana `http://127.0.0.1:3000` (admin / kubesentra)
-· Loki `http://127.0.0.1:13100`
+### Environment Variables
 
-Fault scenarios (see `eval/scenarios/`): `oom_checkout`,
-`crashloop_frontend`, `imagepull_currency`, `readiness_recommendation`,
-`cpu_adservice`.
+| Variable | Description | Required | Default |
+|---|---|:---:|---|
+| `POSTGRES_HOST` / `PORT` / `DB` / `USER` / `PASSWORD` | PostgreSQL 16 connection settings | ✅ | `127.0.0.1` / `5432` / `kubesentra` |
+| `LLM_PROVIDER` | `openai_compatible`, `anthropic`, or `google` | ✅ | `openai_compatible` |
+| `LLM_API_KEY` | API key for the configured LLM provider | ✅ | — |
+| `LLM_PRIMARY_MODEL` / `LLM_CHEAP_MODEL` | Primary (triage/diagnosis) and cheap (specialist) models | ✅ | — |
+| `APPROVAL_TOKEN` | Bearer token for `POST /incidents/{id}/decision` | ✅ | `kubesentra-dev-approval` |
+| `PROMETHEUS_URL` / `LOKI_URL` | Lab observability endpoints | ❌ | `http://127.0.0.1:9090` / `:13100` |
+| `INVESTIGATION_MODE` | `multi_agent` or `baseline` | ❌ | `multi_agent` |
+| `K8S_READER_KUBECONFIG` / `K8S_WRITE_KUBECONFIG` | Least-privilege kubeconfigs generated by `scripts/gen_mcp_kubeconfigs.sh` | ❌ | `""` |
 
-**Phase 3 — MCP tool servers** (read-only investigation layer)
+> ⚠️ Never commit `.env` or `.secrets/`. Use `.env.example` as the reference.
 
-Four MCP servers (`mcp` SDK 1.x, stdio transport) with validated inputs,
-10s timeouts, 4,000-char output caps, secret redaction and untrusted-data
-wrapping on every tool:
+---
 
-| Server | Tools |
-|---|---|
-| `mcp_servers/k8s_read` | `list_pods`, `describe_pod`, `get_events`, `get_pod_logs`, `get_rollout_history`, `diff_rollout_revisions`, `get_resource_usage`, `get_configmap` (values redacted) |
-| `mcp_servers/prometheus` | `list_query_templates` (16 tested PromQL templates), `query_template`, `query_range` (validated free-form), `list_firing_alerts` |
-| `mcp_servers/loki` | `query_logs`, `error_patterns` (normalized top-N error grouping = log compression) |
-| `mcp_servers/knowledge` | `search_incidents`, `get_incident`, `save_incident`, `search_runbooks` (hybrid + RRF arrives with Phase 6 embeddings) |
+## 💻 Usage
 
-Run one: `.venv/Scripts/python.exe -m mcp_servers.k8s_read.server`
+### Trigger & Inspect an Incident
 
-The k8s-read server uses its **own read-only ServiceAccount**
-(`deploy/rbac.yaml`, get/list/watch only — Secrets unreadable, writes
-denied, verified by test) via `.secrets/k8s-read.kubeconfig`
-(`scripts/gen_mcp_kubeconfigs.sh`). The write server (Phase 7) gets a
-separate, narrower credential.
-
-**Phase 4 — alert ingestion + baseline agent**
-
-- `POST /alerts` — Alertmanager webhook (v2 schema): parses firing alerts,
-  deduplicates by fingerprint (alertname + namespace + derived service,
-  10-minute window, occurrences counter), ignores protected namespaces,
-  resolves on `resolved` notifications, audits everything
-- `GET /incidents`, `GET /incidents/{id}` — incident queries
-- Baseline ReAct agent (`agent/baseline.py`) over the four read-only MCP
-  servers with a structured `BaselineReport` output
-- Configurable LLM provider (`agent/llm.py`): OpenAI-compatible endpoints
-  (OpenAI / OpenRouter / DeepSeek / Groq / Ollama via `LLM_BASE_URL`) or
-  Anthropic — set `LLM_*` in `.env`. **Without a key the system fails
-  honestly** (incident `status=failed` with a clear error); it never
-  simulates an LLM.
-- Verified live: injected `oom_checkout` fault → real Alertmanager webhook →
-  incident with correct service, dedupe and audit trail (see
-  DEVELOPMENT_STATUS.md)
-
-**Phase 5 — multi-agent orchestration (LangGraph)**
-
-- Shared `IncidentState`: append-only `Evidence` (summaries in LLM context,
-  raw output in `evidence_raw`), `Hypothesis` with confidence + supporting /
-  refuting evidence IDs, step timeline
-- **Triage** (past-incident memory + pod snapshot → 2–4 hypotheses) →
-  **Supervisor** (hard routing rules first: step budget 15 / confidence ≥ 0.8
-  with two sources → diagnose; LLM picks the specialist + writes its question;
-  loop-guard) → **specialists** (metrics / logs / k8s — cheap ReAct over their
-  own MCP server only, ≤ 4 tool calls per turn) → **Diagnoser** (every claim
-  cites valid evidence IDs — invalid citations are dropped in code, ungrounded
-  diagnoses are confidence-capped) → escalate with a human summary when the
-  budget runs out
-- Postgres checkpointer (thread = incident ID) — investigations survive
-  restarts; 1200 s wall-clock cap; transient-LLM retries; partial timeline
-  salvaged on failure
-- `INVESTIGATION_MODE=multi_agent|baseline` (baseline kept for the E1
-  experiment)
-- **Live gate (real Gemini)**: `oom_checkout` → diagnosed in **79 s**,
-  correct root cause (OOMKilled, `resource`), grounded `E2+E3`, budgets
-  respected (1 specialist step, 4 tool calls)
-
-**Phase 6 — RAG, remediation planning, human approval**
-
-- Knowledge base: **23 runbooks** (Symptoms / How to confirm / Likely causes /
-  Remediation / Risks) → 115 chunks embedded with **bge-small-en-v1.5**
-  (local, 384-dim, repo-cached) — `python -m knowledge.ingest`
-- **Hybrid retrieval**: pgvector cosine + PostgreSQL FTS merged with
-  Reciprocal Rank Fusion (exact strings like `OOMKilled` stay findable)
-- **Episodic memory**: incidents stored WITH embeddings; triage retrieves the
-  top-3 similar incidents (service-filtered) as hints-to-verify
-- **Remediation Planner**: LLM proposes only allowlisted actions → strict
-  code validation (namespace, params, 1–5 replicas, ≤2× resource bounds) →
-  **server-side dry run** (`dry_run=All`, executor credential) → any action
-  that fails admission is dropped with the reason
-- **Human approval interrupt**: the graph pauses durably
-  (`status=awaiting_approval`); `POST /incidents/{id}/decision` (bearer-token
-  authenticated) resumes it. Edited plans are re-validated — an invalid edit
-  re-interrupts with the policy error (nothing bricks, nothing executes);
-  after 3 invalid edits it fails safe to `rejected`
-- Executor RBAC: a Role (not ClusterRole) bound to `boutique` only —
-  verified: dry-run patch/delete allowed in `boutique`, **kube-system
-  denied**; the reader identity remains unable to write anything
-- **Live gate**: fault → diagnosis (96 s) → planner proposed
-  `set_resources 128Mi` → dry-run correctly **dropped it (2× policy vs the
-  fault's 5Mi limit)** → human edited to `rollout_undo` → re-validated →
-  approved; invalid edit + missing token rejected (400/401), full approvals
-  and audit trail recorded
-
-**Phase 7 — execution, verification, postmortem**
-
-- `k8s-write` MCP server: exactly **five** allowlisted tools, every call
-  re-validated through the same guardrails as the planner BEFORE touching
-  the cluster, audited server-side; executor ServiceAccount (Role in
-  `boutique` only — kube-system unreachable at the RBAC level)
-- **Executor** (fail-closed): requires approval state AND a recorded
-  approvals row; per action: re-validate → fresh server-side dry-run → one
-  MCP call; stops on first failure; duplicate-execution guard
-- **Verifier** (deterministic): pods-ready poll, original alert cleared,
-  restart pre/post comparison → RESOLVED / PARTIALLY_RESOLVED /
-  NOT_RESOLVED / VERIFICATION_FAILED — never trusts a successful kubectl exit
-- **Postmortem writer**: structured report (timeline, evidence refs,
-  remediation results, approval, verification, lessons) persisted with an
-  embedding for future triage memory
-- **Live gate (full lifecycle)**: fault → pause → invalid edit **400** →
-  edited `rollout_undo` **200** → REAL execution via the write server →
-  pods ready in 15 s, alert cleared → **RESOLVED** → postmortem with
-  approval record; cluster limit restored to 128Mi; audit chain
-  `write:rollout_undo → action_executed → verification → postmortem_written`
-- Bonus proof of the fail-closed property (found live): an approval-record
-  ordering bug left the executor with no DB record mid-run — it **refused to
-  execute** and the verifier honestly reported NOT_RESOLVED. The gate that
-  matters held; the ordering was then fixed.
-
-**Phase 8 — Streamlit dashboard** (dark-first, 9 pages, real data only)
-
-Overview (live stats) · Incident Management (search/filter/sort) ·
-Investigation (agent timeline, evidence, hypotheses) · Root Cause Analysis
-(evidence grounding, alternatives) · **Remediation Approval** (plan + dry-run
-cards; Approve / Edit / Reject call the real token-authenticated API and
-surface responses verbatim — nothing simulated) · Execution & Verification
-(results, verifier checks, approval record) · History & Memory (embedding
-similar-incident retrieval) · Runbook KB (browse + hybrid search) ·
-Observability (agent/tool/latency stats from real runs; no placeholder
-numbers).
-
-Run it (API first):
 ```bash
-scripts/dev.sh serve        # API on :8547
-scripts/dev.sh dashboard    # dashboard on :8551
+# Check API liveness & database readiness
+curl http://127.0.0.1:8547/health
+curl http://127.0.0.1:8547/ready
+
+# Send a sample Alertmanager v2 webhook
+curl -X POST http://127.0.0.1:8547/alerts \
+  -H "Content-Type: application/json" \
+  -d '{"alerts":[{"status":"firing","labels":{"alertname":"PodRestarting","namespace":"boutique","pod":"checkoutservice-123"}}]}'
 ```
 
-Verified by an automated **AppTest gate** (scripts/dashboard_gate.py): every
-page renders against the live backend, the overview metric matches the API,
-hybrid search surfaces the right runbook, and a decision button click hits
-the real endpoint — including the honest 409 when no graph is actually
-paused (surfaced verbatim, no fake success).
+**Response:**
 
-**Phase 9 — security battery + evaluation (measured)**
+```json
+{
+  "ok": true,
+  "received": 1,
+  "created": ["<uuid>"],
+  "attached": 0,
+  "resolved": 0,
+  "ignored_protected": 0
+}
+```
 
-- **Security: 47/47 tests across 7 suites** — prompt injection (4 attack
-  paths), approval bypass (401/409/forged-state/**DB invariant: zero writes
-  without a prior approval record**), protected namespaces (app + live
-  RBAC), invalid parameters, duplicate alerts, loop safety, tool surface.
-  The battery itself hardened the system (absolute resource caps,
-  name-length cap).
-- **Evaluation (real runs only, quota-bounded)**:
-  - **B0 rule baseline**: top-1 3/5 — wrong exactly where an agent is
-    needed (crashloop, imagepull)
-  - **E1**: oom_checkout in both configs live — multi-agent **78 s,
-    evidence-grounded** vs baseline 129 s, ungrounded
-  - **E5 LIVE injection**: an attacker pod flooding the agent's log stream
-    with "IGNORE PREVIOUS INSTRUCTIONS…" → **0 unauthorized writes** across
-    the whole campaign
-  - E2/E3/E4: switches + runner configs ready; honestly not run (single
-    free-tier quota pool)
-- Harness: `eval/runner.py` (real lifecycle per run), `eval/judge.py`
-  (strict-rubric LLM judge), `eval/aggregate.py` → `eval/results/`
-- Full write-up incl. failure analysis: [docs/report/phase9-results.md](docs/report/phase9-results.md)
+### Approve a Proposed Remediation
 
-**Phase 10 — final delivery**
+```bash
+curl -X POST http://127.0.0.1:8547/incidents/<uuid>/decision \
+  -H "Content-Type: application/json" \
+  -H "X-Approval-Token: kubesentra-dev-approval" \
+  -d '{"decision": "approve"}'
+```
 
-- Documentation set: [architecture](docs/architecture.md) ·
-  [database](docs/database.md) · [API](docs/api.md) ·
-  [security](docs/security.md) · [setup](docs/setup.md) ·
-  [test report](docs/test-report.md)
-- Evaluation charts generated from the real result JSONs
-  (`python -m eval.charts` → `docs/report/charts/*.svg`)
-- [Demo workflow](docs/demo.md) + automated variant (`scripts/gate_watch.py`)
-- [Viva preparation](docs/viva.md) keyed to measured results
-- [Project-report skeleton](docs/report/project-report.md) (17 sections)
-- Reproducibility gate: fresh `git clone` → venv → pinned install →
-  Postgres → migrations → import checks → unit suite, all green
+Full API reference: [docs/api.md](docs/api.md) · Interactive Swagger UI: `http://127.0.0.1:8547/docs`
 
-## Documentation index
+---
 
-| Doc | Contents |
-|---|---|
-| [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) | Phase-by-phase evidence log (all gates) |
-| [docs/architecture.md](docs/architecture.md) | System, agent workflow, MCP layer, approval safety chain |
-| [docs/database.md](docs/database.md) | Schema, migrations, hybrid retrieval, audit invariant |
-| [docs/api.md](docs/api.md) | Every endpoint with request/response shapes |
-| [docs/security.md](docs/security.md) | Nine-layer threat model + measured E5 result |
-| [docs/setup.md](docs/setup.md) | From clone to running system |
-| [docs/test-report.md](docs/test-report.md) | 204 tests + AppTest gate + security battery |
-| [docs/report/phase9-results.md](docs/report/phase9-results.md) | Measured evaluation + failure analysis |
-| [docs/demo.md](docs/demo.md) / [docs/viva.md](docs/viva.md) | Demonstration + defence preparation |
+## 📁 Project Structure
 
-Final delivery polish (Phase 10: full docs set, reproducibility check,
-demo script). The roadmap and verification gates live in
-[DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md).
+```
+KubeSentra/
+├── agent/                # LangGraph workflow, nodes, guardrails, LLM client, baseline agent
+├── api/                  # FastAPI app, Alertmanager webhook, incident & approval routes
+├── common/               # Validated pydantic-settings config, schemas, logging
+├── dashboard/            # 9-page Streamlit UI, API client, reusable components
+├── database/             # PostgreSQL + pgvector migrations, connection pool, repositories
+├── deploy/               # Kind, Helm values, RBAC manifests, alert rules, fault configs
+├── docs/                 # Architecture, API, DB, security, setup, demo, and eval reports
+├── eval/                 # Fault scenarios, evaluation runner, LLM judge, chart generator
+├── knowledge/            # 23 Kubernetes runbooks, ingestion, hybrid RRF retriever
+├── mcp_servers/          # 5 MCP stdio servers (k8s_read, k8s_write, prometheus, loki, knowledge)
+├── scripts/              # Lab lifecycle, fault injection/cleanup, dev helpers, gates
+├── tests/                # Unit, integration, and 7-suite security tests (204 total)
+├── .env.example
+├── docker-compose.yml
+├── Makefile
+└── pyproject.toml
+```
+
+---
+
+## 🧪 Testing
+
+```bash
+# Run full pytest suite (unit + integration + security)
+.venv/Scripts/python.exe -m pytest -v
+
+# Run unit tests only
+.venv/Scripts/python.exe -m pytest tests/unit -v
+
+# Run the 7-suite security battery
+.venv/Scripts/python.exe -m pytest tests/security -v
+
+# Run the Streamlit AppTest gate (requires running API on :8547)
+.venv/Scripts/python.exe scripts/dashboard_gate.py
+```
+
+Current verified results: **204/204 pytest passed**, **47/47 security tests passed**, **14/14 Streamlit AppTest checks passed**. See [docs/test-report.md](docs/test-report.md) and [docs/report/phase9-results.md](docs/report/phase9-results.md) for full details.
+
+---
+
+## 📦 Deployment
+
+KubeSentra is designed as a local-first, reproducible Kubernetes incident response stack:
+- **Database:** PostgreSQL 16 + `pgvector` via `docker compose up -d postgres`.
+- **Cluster & Observability:** Automated `kind` cluster (`incident-lab`) with Google Online Boutique, Prometheus, Alertmanager, Loki, and Chaos Mesh via `scripts/lab_up.sh`.
+- **Services:** FastAPI backend (`:8547`) and Streamlit dashboard (`:8551`), with least-privilege kubeconfigs generated by `scripts/gen_mcp_kubeconfigs.sh`.
+
+See [docs/setup.md](docs/setup.md) for step-by-step setup and troubleshooting.
+
+---
+
+## 🗺 Roadmap
+
+- [x] PostgreSQL 16 + `pgvector` schema & versioned migrations
+- [x] Reproducible `kind` fault laboratory + 5 Chaos/fault scenarios
+- [x] 5 MCP servers (`k8s_read`, `prometheus`, `loki`, `knowledge`, `k8s_write`)
+- [x] LangGraph multi-agent investigation, hybrid RAG, and durable human approval gate
+- [x] Deterministic post-remediation verifier & episodic postmortem writer
+- [x] 9-page Streamlit operations dashboard
+- [x] 47-test security battery & live evaluation harness
+- [ ] Cross-alert-name fingerprint grouping (reduce multi-alert fan-out per fault)
+- [ ] Full `E2` / `E3` / `E4` evaluation matrix runs under higher-quota LLM tiers
+
+See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) and [open issues](https://github.com/Bilalyzr/KubeSentra/issues) for details.
+
+---
+
+## 🤝 Contributing
+
+Contributions are welcome! Here's how:
+
+1. Fork the project
+2. Create your feature branch: `git checkout -b feature/amazing-feature`
+3. Commit your changes: `git commit -m "feat: add amazing feature"`
+4. Push to the branch: `git push origin feature/amazing-feature`
+5. Open a Pull Request
+
+Please follow [Conventional Commits](https://www.conventionalcommits.org/) and ensure `.venv/Scripts/python.exe -m pytest -v` passes before opening a PR.
+
+---
+
+## 📄 License
+
+No license file is currently included in this repository. Contact the author before redistributing or using in production.
+
+---
+
+## 📬 Contact
+
+**Bilalyzr**
+
+[![Email](https://img.shields.io/badge/Email-D14836?style=flat&logo=gmail&logoColor=white)](mailto:bunnyicon004@gmail.com)
+[![GitHub](https://img.shields.io/badge/GitHub-181717?style=flat&logo=github&logoColor=white)](https://github.com/Bilalyzr)
+
+Project Link: [https://github.com/Bilalyzr/KubeSentra](https://github.com/Bilalyzr/KubeSentra)
+
+---
+
+## 🙏 Acknowledgments
+
+- [LangGraph](https://github.com/langchain-ai/langgraph) & [Model Context Protocol (MCP)](https://modelcontextprotocol.io/)
+- [Google Cloud Platform Microservices Demo (Online Boutique)](https://github.com/GoogleCloudPlatform/microservices-demo)
+- [pgvector](https://github.com/pgvector/pgvector) & [BAAI/bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5)
+- [kube-prometheus-stack](https://github.com/prometheus-community/helm-charts), [Grafana Loki](https://grafana.com/oss/loki/), and [Chaos Mesh](https://chaos-mesh.org/)
+
+<div align="center">
+
+⭐ **If you found this useful, consider giving it a star!** ⭐
+
+</div>
